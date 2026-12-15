@@ -16,10 +16,8 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Select Xcode 26
-        run: |
-          sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
-          xcodebuild -version
+      - name: Use default Xcode (26.6 on macos-26)
+        run: xcodebuild -version
 
       - name: Show toolchain
         run: |
