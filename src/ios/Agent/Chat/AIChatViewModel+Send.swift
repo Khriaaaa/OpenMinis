@@ -2602,7 +2602,7 @@ final class DshLocalEngine {
         let fm = FileManager.default
         let nodePath = hostEngineDir.appendingPathComponent("node").path
         let binPath = hostEngineDir.appendingPathComponent("dsh/lib/bin.js").path
-        let needsExtract = !(fm.isExecutableFile(atPath: nodePath) && fm.fileExists(atPath: binPath))
+        let needsExtract = !(fm.fileExists(atPath: nodePath) && fm.fileExists(atPath: binPath))
 
         if needsExtract {
             let payloadPath = hostPayloadFile.path
@@ -2670,7 +2670,7 @@ final class DshLocalEngine {
             }
 
             var ticks = 0
-            while token == nil && ticks < 480 {
+            while token == nil && ticks < 800 {
                 if let f = startFailure { throw LocalEngineError.startFailed(f) }
                 try await Task.sleep(nanoseconds: 500_000_000)
                 ticks += 1
