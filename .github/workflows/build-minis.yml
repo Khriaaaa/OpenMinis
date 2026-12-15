@@ -19,7 +19,7 @@ jobs:
 
       - name: Install build tools
         run: |
-          brew install ninja llvm libarchive pkg-config go
+          brew install ninja llvm lld libarchive pkg-config go
           brew install meson
           xcodebuild -downloadComponent MetalToolchain || true
 
