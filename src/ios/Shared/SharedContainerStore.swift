@@ -3,7 +3,13 @@ import Foundation
 /// Reads and writes PendingShare data to the App Group shared container.
 /// Compiled into both the main app target and the Share Extension target.
 enum SharedContainerStore {
-    static let appGroupID = "group.com.openminis.app"
+    static let appGroupID: String = {
+        let real = "group.com.openminis.app"
+        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: real) != nil { return real }
+        let resigned = real + ".RG2B8SSTK9"
+        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: resigned) != nil { return resigned }
+        return real
+    }()
 
     private static let pendingShareKey = "pendingShare"
 
