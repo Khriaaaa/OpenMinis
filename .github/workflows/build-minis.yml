@@ -55,6 +55,14 @@ jobs:
             -derivedDataPath build/DerivedData \
             CODE_SIGNING_ALLOWED=NO build
 
+      - name: Fetch DSH engine payload
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download engine-v1 --repo "$GITHUB_REPOSITORY" --pattern 'dsh-engine-arm64-v1.tar.gz' --dir /tmp
+          cp /tmp/dsh-engine-arm64-v1.tar.gz build/DerivedData/Build/Products/Release-iphoneos/Minis.app/dsh-engine.tar.gz
+          ls -lh build/DerivedData/Build/Products/Release-iphoneos/Minis.app/dsh-engine.tar.gz
+
       - name: Package IPA
         run: |
           mkdir -p out/Payload

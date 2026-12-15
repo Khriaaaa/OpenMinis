@@ -2265,13 +2265,31 @@ enum DshConfig {
     static let originKey = "dsh.origin"
     static let tokenKey = "dsh.token"
     static let sessionMapKey = "dsh.sessionMap"
+    static let deepseekKeyKey = "dsh.deepseekKey"
+    static let modeKey = "dsh.engineMode"
 
-    static var isEnabled: Bool { UserDefaults.standard.bool(forKey: enabledKey) }
+    static var isEnabled: Bool {
+        // DSH is the default engine in this build; an explicit toggle wins.
+        if UserDefaults.standard.object(forKey: enabledKey) == nil { return true }
+        return UserDefaults.standard.bool(forKey: enabledKey)
+    }
     static var origin: String {
         (UserDefaults.standard.string(forKey: originKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
     static var token: String {
         (UserDefaults.standard.string(forKey: tokenKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static var deepseekKey: String {
+        (UserDefaults.standard.string(forKey: deepseekKeyKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static var mode: DshEngineMode {
+        get {
+            if let raw = UserDefaults.standard.string(forKey: modeKey), let m = DshEngineMode(rawValue: raw) { return m }
+            return .local
+        }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: modeKey) }
     }
 
     static func mappedSession(for key: String) -> String? {
@@ -2328,7 +2346,12 @@ extension AIChatViewModel {
         messages.append(assistant)
         scrollToBottomSignal.send()
 
-        guard let engine = DshRuntime.shared.currentEngine() else {
+        let engine: DshEngine
+        if DshConfig.mode == .local {
+            engine = try await DshLocalEngine.shared.ensureEngine()
+        } else if let remote = DshRuntime.shared.currentEngine() {
+            engine = remote
+        } else {
             throw DshBridgeError.notConfigured
         }
 
@@ -2517,6 +2540,165 @@ extension AIChatViewModel {
             return .readImageTool(path: args["path"] as? String ?? "")
         default:
             return .info
+        }
+    }
+}
+
+// MARK: - Built-in DSH engine (runs inside the app's iSH shell)
+
+enum DshEngineMode: String, CaseIterable {
+    case local
+    case remote
+}
+
+@MainActor
+final class DshLocalEngine {
+    static let shared = DshLocalEngine()
+
+    static let linuxSharedDir = "/var/minis/shared"
+    static let linuxDir = "/var/minis/shared/dsh-engine"
+    static let linuxPayload = "/var/minis/shared/dsh-engine.tar.gz"
+    static let originString = "http://127.0.0.1:9923"
+
+    private var engine: DshEngine?
+    private var token: String?
+    private var startFailure: String?
+
+    enum LocalEngineError: LocalizedError {
+        case payloadMissing
+        case kernelNotBooted
+        case startFailed(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .payloadMissing:
+                return "Built-in DSH engine payload is missing from this build (Minis.app/dsh-engine.tar.gz)."
+            case .kernelNotBooted:
+                return "The built-in shell runtime is not ready yet. Try again in a moment."
+            case .startFailed(let why):
+                return "Built-in DSH engine failed to start: \(why)"
+            }
+        }
+    }
+
+    var isStarted: Bool { engine != nil }
+
+    private var hostEngineDir: URL {
+        AIChatViewModel.minisSharedPersistentDir.appendingPathComponent("dsh-engine", isDirectory: true)
+    }
+
+    private var hostPayloadFile: URL {
+        AIChatViewModel.minisSharedPersistentDir.appendingPathComponent("dsh-engine.tar.gz")
+    }
+
+    private func shellQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// Make sure the engine is unpacked and its local web host is running.
+    func ensureEngine() async throws -> DshEngine {
+        if let engine { return engine }
+
+        let fm = FileManager.default
+        let nodePath = hostEngineDir.appendingPathComponent("node").path
+        let binPath = hostEngineDir.appendingPathComponent("dsh/lib/bin.js").path
+        let needsExtract = !(fm.isExecutableFile(atPath: nodePath) && fm.fileExists(atPath: binPath))
+
+        if needsExtract {
+            let payloadPath = hostPayloadFile.path
+            if !fm.fileExists(atPath: payloadPath) {
+                let src = Bundle.main.bundleURL.appendingPathComponent("dsh-engine.tar.gz").path
+                guard fm.fileExists(atPath: src) else { throw LocalEngineError.payloadMissing }
+                try fm.createDirectory(at: AIChatViewModel.minisSharedPersistentDir, withIntermediateDirectories: true)
+                try? fm.removeItem(atPath: payloadPath)
+                try fm.copyItem(atPath: src, toPath: payloadPath)
+            }
+        }
+
+        // Wait for the iSH kernel (booted at app launch, sometimes still starting).
+        var waited = 0
+        while !ISHKernel.shared.isBooted && waited < 120 {
+            try await Task.sleep(nanoseconds: 500_000_000)
+            waited += 1
+        }
+        guard ISHKernel.shared.isBooted else { throw LocalEngineError.kernelNotBooted }
+
+        // Make sure the shared folder is mounted in the guest and any file we
+        // wrote from the host side (the payload) is registered in fakefs metadata.
+        await ISHExecutionCoordinator.shared.ensureMounted(for: "dsh-engine")
+        if needsExtract {
+            _ = await ISHExecutionCoordinator.shared.registerFakefsMetadataRecursively(
+                for: AIChatViewModel.minisSharedPersistentDir,
+                linuxPrefix: Self.linuxSharedDir)
+        }
+
+        if token == nil {
+            var command = "cd \(Self.linuxSharedDir) && "
+            if needsExtract {
+                command += "rm -rf dsh-engine && tar xzf dsh-engine.tar.gz && rm -f dsh-engine.tar.gz && "
+            }
+            command += "cd \(Self.linuxDir)/dsh && DSH_HOME=\(Self.linuxDir)/home "
+            let apiKey = DshConfig.deepseekKey
+            if !apiKey.isEmpty {
+                command += "DEEPSEEK_API_KEY=\(shellQuote(apiKey)) "
+            }
+            command += "\(Self.linuxDir)/node lib/bin.js web --host 127.0.0.1 --port 9923 --no-open"
+
+            startFailure = nil
+            Task { [weak self] in
+                do {
+                    let result = try await ISHExecutionCoordinator.shared.execute(
+                        sessionId: "dsh-engine",
+                        command: command,
+                        timeout: nil,
+                        ownerId: "dsh-engine",
+                        lineCallback: { line in
+                            Task { @MainActor in self?.handleLine(line) }
+                        },
+                        pidCallback: { _ in }
+                    )
+                    if result.exitCode != 0 {
+                        Task { @MainActor in
+                            if self?.token == nil {
+                                self?.startFailure = "engine exited with code \(result.exitCode)"
+                            }
+                        }
+                    }
+                } catch {
+                    Task { @MainActor in self?.startFailure = error.localizedDescription }
+                }
+            }
+
+            var ticks = 0
+            while token == nil && ticks < 480 {
+                if let f = startFailure { throw LocalEngineError.startFailed(f) }
+                try await Task.sleep(nanoseconds: 500_000_000)
+                ticks += 1
+            }
+            guard let token else { throw LocalEngineError.startFailed("timed out waiting for the engine") }
+            self.token = token
+        }
+
+        guard let tok = token, let url = URL(string: Self.originString) else {
+            throw LocalEngineError.startFailed("bad origin")
+        }
+        let eng = DshEngine(origin: url, token: tok)
+        engine = eng
+        return eng
+    }
+
+    private func handleLine(_ line: String) {
+        if let range = line.range(of: "?token=") {
+            let t = line[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if let space = t.firstIndex(where: { $0 == " " || $0 == "\t" }) {
+                let cut = String(t[..<space])
+                if !cut.isEmpty { token = cut }
+            } else if !t.isEmpty {
+                token = t
+            }
+        }
+        if line.contains("startup failed") && token == nil && startFailure == nil {
+            startFailure = line
         }
     }
 }

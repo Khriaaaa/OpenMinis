@@ -266,23 +266,6 @@ struct SettingsSheet: View {
                                 .background(.orange, in: Circle())
                         }
                     }
-                    if #available(iOS 17.0, *) {
-                        NavigationLink {
-                            // v2 is the default sync engine; legacy v1
-                            // settings page is unreachable from here.
-                            CloudSyncSettingsV2View()
-                        } label: {
-                            Label {
-                                Text("iCloud Sync")
-                            } icon: {
-                                Image(systemName: "icloud")
-                                    .font(.system(size: 9))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 21, height: 21)
-                                    .background(.cyan, in: Circle())
-                            }
-                        }
-                    }
                     NavigationLink {
                         BackupAndRestoreView()
                     } label: {
@@ -732,9 +715,11 @@ struct SettingsSheet: View {
 // MARK: - DSH Engine Settings
 
 struct DshSettingsView: View {
-    @AppStorage("dsh.enabled") private var enabled: Bool = false
+    @AppStorage("dsh.enabled") private var enabled: Bool = true
+    @AppStorage("dsh.engineMode") private var modeRaw: String = "local"
     @AppStorage("dsh.origin") private var origin: String = ""
     @AppStorage("dsh.token") private var token: String = ""
+    @AppStorage("dsh.deepseekKey") private var deepseekKey: String = ""
     @State private var isTesting = false
     @State private var testResult: String?
 
@@ -745,42 +730,98 @@ struct DshSettingsView: View {
             } header: {
                 Text("DSH Engine")
             } footer: {
-                Text("When on, every chat turn is sent to a DSH host (the deepseek-shell engine) instead of the built-in agent loop. When off, the app behaves exactly as before.")
+                Text("When on, every chat turn is driven by the DSH engine instead of the built-in agent loop. When off, the app behaves like stock OpenMinis.")
             }
 
-            Section("Engine Host") {
-                TextField("http://192.168.1.10:9923", text: $origin)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
-                SecureField("Launch token (optional)", text: $token)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
+            Section("Engine") {
+                Picker("Engine", selection: $modeRaw) {
+                    Text("Built-in (this iPhone)").tag("local")
+                    Text("Remote host").tag("remote")
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
             }
 
-            Section {
-                Button {
-                    testConnection()
-                } label: {
-                    HStack {
-                        Text("Test Connection")
-                        Spacer()
-                        if isTesting { ProgressView() }
+            if modeRaw == "local" {
+                Section {
+                    SecureField("DeepSeek API key (optional)", text: $deepseekKey)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    Button {
+                        testLocal()
+                    } label: {
+                        HStack {
+                            Text("Test Built-in Engine")
+                            Spacer()
+                            if isTesting { ProgressView() }
+                        }
                     }
+                    .disabled(isTesting)
+                    if let testResult {
+                        Text(testResult)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("Built-in engine")
+                } footer: {
+                    Text("The engine runs inside the app's own shell. The first use unpacks it (takes about a minute); after that it starts on demand. The API key is passed to the engine as DEEPSEEK_API_KEY; leave it empty to use whatever the engine already has.")
                 }
-                .disabled(isTesting || origin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            } else {
+                Section("Engine Host") {
+                    TextField("http://192.168.1.10:9923", text: $origin)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    SecureField("Launch token (optional)", text: $token)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
 
-                if let testResult {
-                    Text(testResult)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                Section {
+                    Button {
+                        testConnection()
+                    } label: {
+                        HStack {
+                            Text("Test Connection")
+                            Spacer()
+                            if isTesting { ProgressView() }
+                        }
+                    }
+                    .disabled(isTesting || origin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if let testResult {
+                        Text(testResult)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                } footer: {
+                    Text("The host prints its URL with a launch token when it starts (for example `dsh web`). Paste both here.")
                 }
-            } footer: {
-                Text("The host prints its URL with a launch token when it starts (for example `dsh web`). Paste both here.")
             }
         }
         .navigationTitle("DSH Engine")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func testLocal() {
+        isTesting = true
+        testResult = nil
+        Task {
+            do {
+                let engine = try await DshLocalEngine.shared.ensureEngine()
+                let list = try await engine.sessions()
+                await MainActor.run {
+                    isTesting = false
+                    testResult = "Built-in engine is running (\(list.count) session(s))."
+                }
+            } catch {
+                await MainActor.run {
+                    isTesting = false
+                    testResult = "Failed: \(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     private func testConnection() {
