@@ -20,7 +20,7 @@ jobs:
       - name: Install build tools
         run: |
           brew install ninja llvm libarchive pkg-config go
-          pip3 install meson
+          brew install meson
           xcodebuild -downloadComponent MetalToolchain || true
 
       - name: Copy xcconfig + properties
