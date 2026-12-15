@@ -204,6 +204,22 @@ struct SettingsSheet: View {
                     }
                 }
 
+                Section("DSH Engine") {
+                    NavigationLink {
+                        DshSettingsView()
+                    } label: {
+                        Label {
+                            Text("DSH Engine")
+                        } icon: {
+                            Image(systemName: "cpu")
+                                .font(.system(size: 9))
+                                .foregroundStyle(.white)
+                                .frame(width: 21, height: 21)
+                                .background(.purple, in: Circle())
+                        }
+                    }
+                }
+
                 Section("Storage") {
                     NavigationLink {
                         StorageManagementView()
@@ -711,4 +727,86 @@ struct SettingsSheet: View {
 
 #Preview {
     ContentView()
+}
+
+// MARK: - DSH Engine Settings
+
+struct DshSettingsView: View {
+    @AppStorage("dsh.enabled") private var enabled: Bool = false
+    @AppStorage("dsh.origin") private var origin: String = ""
+    @AppStorage("dsh.token") private var token: String = ""
+    @State private var isTesting = false
+    @State private var testResult: String?
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Use DSH Engine", isOn: $enabled)
+            } header: {
+                Text("DSH Engine")
+            } footer: {
+                Text("When on, every chat turn is sent to a DSH host (the deepseek-shell engine) instead of the built-in agent loop. When off, the app behaves exactly as before.")
+            }
+
+            Section("Engine Host") {
+                TextField("http://192.168.1.10:9923", text: $origin)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                SecureField("Launch token (optional)", text: $token)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+            }
+
+            Section {
+                Button {
+                    testConnection()
+                } label: {
+                    HStack {
+                        Text("Test Connection")
+                        Spacer()
+                        if isTesting { ProgressView() }
+                    }
+                }
+                .disabled(isTesting || origin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                if let testResult {
+                    Text(testResult)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            } footer: {
+                Text("The host prints its URL with a launch token when it starts (for example `dsh web`). Paste both here.")
+            }
+        }
+        .navigationTitle("DSH Engine")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func testConnection() {
+        let raw = origin.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: raw), url.scheme != nil else {
+            testResult = "Invalid URL"
+            return
+        }
+        let tk = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        isTesting = true
+        testResult = nil
+        Task {
+            do {
+                let engine = DshEngine(origin: url, token: tk.isEmpty ? nil : tk)
+                try await engine.authenticate()
+                let list = try await engine.sessions()
+                await MainActor.run {
+                    isTesting = false
+                    testResult = "Connected. \(list.count) session(s)."
+                }
+            } catch {
+                await MainActor.run {
+                    isTesting = false
+                    testResult = "Failed: \(error.localizedDescription)"
+                }
+            }
+        }
+    }
 }

@@ -587,7 +587,7 @@ extension AIChatViewModel {
             defer { SessionConcurrencyManager.shared.release(slotLease) }
 
             do {
-                try await self.runAgentLoop()
+                try await self.runTurnLoop()
             } catch is CancellationError {
                 logger.info("Agent loop cancelled")
                 self.finishStoppedTurn()
@@ -808,7 +808,7 @@ extension AIChatViewModel {
             defer { SessionConcurrencyManager.shared.release(slotLease) }
 
             do {
-                try await self.runAgentLoop(resumingAt: existingMsgIdx, committedBlocks: existingBlockCount)
+                try await self.runTurnLoop(resumingAt: existingMsgIdx, committedBlocks: existingBlockCount)
             } catch is CancellationError {
                 logger.info("Agent loop cancelled (retry)")
                 self.finishStoppedTurn()
@@ -952,7 +952,7 @@ extension AIChatViewModel {
             defer { SessionConcurrencyManager.shared.release(slotLease) }
 
             do {
-                try await self.runAgentLoop(resumingAt: existingMsgIdx, committedBlocks: existingBlockCount)
+                try await self.runTurnLoop(resumingAt: existingMsgIdx, committedBlocks: existingBlockCount)
             } catch is CancellationError {
                 logger.info("Agent loop cancelled (resume)")
                 self.finishStoppedTurn()
@@ -1075,7 +1075,7 @@ extension AIChatViewModel {
             defer { SessionConcurrencyManager.shared.release(slotLease) }
 
             do {
-                try await self.runAgentLoop()
+                try await self.runTurnLoop()
             } catch is CancellationError {
                 logger.info("Agent loop cancelled (orphan-tail resume)")
                 self.finishStoppedTurn()
@@ -1421,5 +1421,1102 @@ enum SendPerf {
         log.info("[SendPerf] total sync=\(s)ms firstFrame=\(f)ms firstCommit=\(c)ms snapshotApplied=\(a)ms msgs=\(msgs) agentHistory=\(agentHistory) effectiveEntries=\(effectiveEntries) historyTokens=\(historyTokens) replanned=\(replanned) origin=\(origin) outcome=\(outcome) gen=\(generation)")
         phase = .idle
         pendingMessageId = nil
+    }
+}
+
+// ===== from DshKit/JSON.swift =====
+
+/// Minimal lossless DshJSON value. Deliberately boring: the wire is DshJSON, the UI is Swift,
+/// and everything in between goes through this type.
+public enum DshJSON: Sendable, Equatable {
+    case null
+    case bool(Bool)
+    case number(Double)
+    case string(String)
+    case array([DshJSON])
+    case object([String: DshJSON])
+}
+
+// MARK: - Literals
+
+extension DshJSON: ExpressibleByNilLiteral {
+    public init(nilLiteral: ()) { self = .null }
+}
+
+extension DshJSON: ExpressibleByBooleanLiteral {
+    public init(booleanLiteral value: Bool) { self = .bool(value) }
+}
+
+extension DshJSON: ExpressibleByIntegerLiteral {
+    public init(integerLiteral value: Int) { self = .number(Double(value)) }
+}
+
+extension DshJSON: ExpressibleByFloatLiteral {
+    public init(floatLiteral value: Double) { self = .number(value) }
+}
+
+extension DshJSON: ExpressibleByStringLiteral {
+    public init(stringLiteral value: String) { self = .string(value) }
+}
+
+extension DshJSON: ExpressibleByArrayLiteral {
+    public init(arrayLiteral elements: DshJSON...) { self = .array(elements) }
+}
+
+extension DshJSON: ExpressibleByDictionaryLiteral {
+    public init(dictionaryLiteral elements: (String, DshJSON)...) {
+        self = .object(Dictionary(elements, uniquingKeysWith: { _, last in last }))
+    }
+}
+
+// MARK: - Access
+
+public extension DshJSON {
+    subscript(key: String) -> DshJSON {
+        if case let .object(object) = self { return object[key] ?? .null }
+        return .null
+    }
+
+    subscript(path: String...) -> DshJSON {
+        path.reduce(self) { $0[$1] }
+    }
+
+    var isNull: Bool { if case .null = self { true } else { false } }
+
+    var bool: Bool? { if case let .bool(value) = self { value } else { nil } }
+    var int: Int? {
+        switch self {
+        case let .number(value): return Int(value)
+        case let .string(text): return Int(text)
+        default: return nil
+        }
+    }
+    var double: Double? {
+        switch self {
+        case let .number(value): return value
+        case let .string(text): return Double(text)
+        default: return nil
+        }
+    }
+    var string: String? { if case let .string(value) = self { value } else { nil } }
+    var array: [DshJSON] { if case let .array(value) = self { value } else { [] } }
+    var object: [String: DshJSON]? { if case let .object(value) = self { value } else { nil } }
+
+    /// Decode a DshJSON string that itself holds DshJSON (tool-call arguments arrive this way).
+    var embeddedJSON: DshJSON? {
+        guard let text = string, let data = text.data(using: .utf8) else { return nil }
+        return try? DshJSON.parse(data)
+    }
+}
+
+// MARK: - Codec
+
+public extension DshJSON {
+    static func parse(_ data: Data) throws -> DshJSON {
+        let any = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+        return DshJSON(any)
+    }
+
+    init(_ any: Any) {
+        switch any {
+        case is NSNull:
+            self = .null
+        case let value as NSNumber:
+            // `as? Bool` succeeds for NSNumber(0)/NSNumber(1) on Darwin and Linux alike,
+            // so a numeric 0/1 would silently become false/true. CFBoolean is the only
+            // NSNumber whose objC type is 'c'/'B'; DshJSON integers are 'i'/'q'/'d'.
+            let objcType = String(cString: value.objCType)
+            self = (objcType == "c" || objcType == "B")
+                ? .bool(value.boolValue)
+                : .number(value.doubleValue)
+        case let value as String:
+            self = .string(value)
+        case let value as DshJSON:
+            self = value
+        case let value as [Any]:
+            self = .array(value.map(DshJSON.init))
+        case let value as [String: Any]:
+            self = .object(value.mapValues(DshJSON.init))
+        default:
+            self = .null
+        }
+    }
+
+    var foundationValue: Any {
+        switch self {
+        case .null: return NSNull()
+        case let .bool(value): return value
+        case let .number(value): return value
+        case let .string(value): return value
+        case let .array(value): return value.map(\.foundationValue)
+        case let .object(value): return value.mapValues(\.foundationValue)
+        }
+    }
+
+    func encode() throws -> Data {
+        try JSONSerialization.data(withJSONObject: foundationValue, options: [.fragmentsAllowed])
+    }
+
+    func encodedString() -> String {
+        (try? encode()).map { String(decoding: $0, as: UTF8.self) } ?? ""
+    }
+}
+
+// MARK: - Convenience
+
+public extension DshJSON {
+    /// Merge one string-valued field into an object (used to assemble requests).
+    func setting(_ key: String, _ value: DshJSON) -> DshJSON {
+        var fields = object ?? [:]
+        fields[key] = value
+        return .object(fields)
+    }
+
+    /// Pretty print a tool-call argument blob for display; falls back to the raw string.
+    var prettyPrinted: String {
+        guard let text = string else { return encodedString() }
+        guard let data = text.data(using: .utf8), let parsed = try? DshJSON.parse(data) else { return text }
+        return prettyPrint(parsed, indent: 0)
+    }
+
+    private func prettyPrint(_ value: DshJSON, indent: Int) -> String {
+        let pad = String(repeating: "  ", count: indent)
+        let inner = String(repeating: "  ", count: indent + 1)
+        switch value {
+        case .null, .bool, .number, .string:
+            return scalarText(value)
+        case let .array(items):
+            guard !items.isEmpty else { return "[]" }
+            let body = items.map { inner + prettyPrint($0, indent: indent + 1) }.joined(separator: ",\n")
+            return "[\n" + body + "\n" + pad + "]"
+        case let .object(fields):
+            guard !fields.isEmpty else { return "{}" }
+            let body = fields.keys.sorted().map { key in
+                inner + "\"" + key + "\": " + prettyPrint(fields[key]!, indent: indent + 1)
+            }.joined(separator: ",\n")
+            return "{\n" + body + "\n" + pad + "}"
+        }
+    }
+
+    private func scalarText(_ value: DshJSON) -> String {
+        switch value {
+        case .null: return "null"
+        case let .bool(v): return v ? "true" : "false"
+        case let .number(v): return v == v.rounded() ? String(Int(v)) : String(v)
+        case let .string(v): return v
+        default: return ""
+        }
+    }
+}
+
+
+// ===== from DshKit/EngineClient.swift =====
+
+/// Error reported by the engine for one RPC, or by the transport itself.
+public struct DshEngineError: LocalizedError, Sendable {
+    public let code: String?
+    public let message: String
+    public let detail: DshJSON
+
+    public init(code: String?, message: String, detail: DshJSON = .null) {
+        self.code = code
+        self.message = message
+        self.detail = detail
+    }
+
+    public var errorDescription: String? { message }
+}
+
+/// The engine's HTTP API, spoken exactly the way its own web frontend speaks it:
+/// the launch token is exchanged for a session cookie, then every call is
+/// `POST /api/<method>` carrying a `client-request` envelope.
+///
+/// Shape and behaviour follow fish-pocket's `Core/DshEngineClient.swift` (MIT).
+public final class DshEngineClient: NSObject, @unchecked Sendable, URLSessionTaskDelegate {
+    public let origin: URL
+    public private(set) var cookieHeader: String?
+
+    private var session: URLSession!
+    private let lock = NSLock()
+
+    /// - Parameter origin: e.g. `http://192.168.1.10:9923` — no path, no query.
+    public init(origin: URL) {
+        self.origin = origin
+        super.init()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.timeoutIntervalForRequest = 600
+        configuration.waitsForConnectivity = true
+        session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+    }
+
+    /// GET `/?token=…` answers 303 with `Set-Cookie`; read the cookie instead of following it.
+    public func authenticate(token: String?) async throws {
+        guard let token, !token.isEmpty else { return }   // hosts on loopback may not require one
+        guard var components = URLComponents(url: origin, resolvingAgainstBaseURL: false) else {
+            throw DshEngineError(code: "AUTH", message: "主机地址无效")
+        }
+        components.queryItems = [URLQueryItem(name: "token", value: token)]
+        guard let url = components.url else { throw DshEngineError(code: "AUTH", message: "令牌无法编码") }
+
+        let (_, response) = try await session.data(for: URLRequest(url: url))
+        guard let http = response as? HTTPURLResponse,
+              let setCookie = http.value(forHTTPHeaderField: "Set-Cookie"),
+              let pair = setCookie.split(separator: ";").first
+        else {
+            throw DshEngineError(code: "AUTH", message: "引擎拒绝了登录令牌（HTTP \((response as? HTTPURLResponse)?.statusCode ?? 0)）")
+        }
+        lock.lock()
+        cookieHeader = String(pair).trimmingCharacters(in: .whitespaces)
+        lock.unlock()
+    }
+
+    /// A request carrying the session cookie.
+    public func request(_ url: URL) -> URLRequest {
+        var request = URLRequest(url: url)
+        lock.lock()
+        let cookie = cookieHeader
+        lock.unlock()
+        if let cookie { request.setValue(cookie, forHTTPHeaderField: "Cookie") }
+        return request
+    }
+
+    /// One RPC call; returns `result.value`, throws `result.error`.
+    @discardableResult
+    public func call(_ method: String, _ args: DshJSON = .object([:])) async throws -> DshJSON {
+        var request = self.request(origin.appendingPathComponent("api/\(method)"))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "content-type")
+        let envelope: DshJSON = [
+            "type": "client-request",
+            "rpcId": .string(UUID().uuidString.lowercased()),
+            "method": .string(method),
+            "payload": ["args": args],
+        ]
+        request.httpBody = try envelope.encode()
+
+        let (data, response) = try await session.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard let reply = try? DshJSON.parse(data) else {
+            throw DshEngineError(code: "HTTP_\(status)", message: "\(method) 返回了无法解析的响应（HTTP \(status)）")
+        }
+        let result = reply["result"]
+        if result["ok"].bool == true { return result["value"] }
+        let error = result["error"].isNull ? reply["error"] : result["error"]
+        throw DshEngineError(
+            code: error["code"].string,
+            message: error["message"].string ?? "\(method) 调用失败（HTTP \(status)）",
+            detail: error
+        )
+    }
+
+    /// Do not follow the 303: following it would consume the Set-Cookie we need.
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
+
+// ===== from DshKit/StreamMux.swift =====
+
+/// Every streaming endpoint (`session/follow`, `session/control`, `workspace/follow`, …)
+/// shares one WebSocket at `/api/remote.mux`. Each logical stream is opened with
+/// `{type:"open", streamId, endpoint, payload:{args}}`; the engine answers with `item`
+/// frames and finishes with `end` or `error`; the client may `cancel`.
+///
+/// Shape and behaviour follow fish-pocket's `Core/DshStreamMux.swift` (MIT).
+public final class DshStreamMux: NSObject, @unchecked Sendable, URLSessionWebSocketDelegate {
+    private struct State {
+        var task: URLSessionWebSocketTask?
+        var opened = false
+        var waiters: [CheckedContinuation<Void, Error>] = []
+        var streams: [String: AsyncThrowingStream<DshJSON, Error>.Continuation] = [:]
+    }
+
+    private let client: DshEngineClient
+    private let lock = NSLock()
+    private var state = State()
+
+    public init(client: DshEngineClient) {
+        self.client = client
+        super.init()
+    }
+
+    /// Open one logical stream. The sequence ends on the engine's `end`, throws its `error`,
+    /// and cancels the engine-side stream when the consumer stops iterating.
+    public func open(_ endpoint: String, _ args: DshJSON) -> AsyncThrowingStream<DshJSON, Error> {
+        openDuplex(endpoint, args).items
+    }
+
+    /// A stream that also carries the client's items up (terminal input, for example):
+    /// `send` delivers one `item` frame on the same logical stream.
+    public func openDuplex(
+        _ endpoint: String,
+        _ args: DshJSON
+    ) -> (items: AsyncThrowingStream<DshJSON, Error>, send: @Sendable (DshJSON) async throws -> Void) {
+        let streamId = UUID().uuidString.lowercased()
+
+        let items = AsyncThrowingStream<DshJSON, Error> { continuation in
+            lock.lock(); state.streams[streamId] = continuation; lock.unlock()
+
+            continuation.onTermination = { [weak self] reason in
+                guard let self else { return }
+                self.lock.lock()
+                let wasOpen = self.state.streams.removeValue(forKey: streamId) != nil
+                self.lock.unlock()
+                if case .cancelled = reason, wasOpen {
+                    Task { try? await self.send(["type": "cancel", "streamId": .string(streamId)]) }
+                }
+            }
+
+            Task {
+                do {
+                    try await self.send([
+                        "type": "open",
+                        "streamId": .string(streamId),
+                        "endpoint": .string(endpoint),
+                        "payload": ["args": args],
+                    ])
+                } catch {
+                    self.finish(streamId, error)
+                }
+            }
+        }
+
+        let send: @Sendable (DshJSON) async throws -> Void = { [weak self] value in
+            try await self?.send(["type": "item", "streamId": .string(streamId), "value": value])
+        }
+        return (items, send)
+    }
+
+    // MARK: - Frames
+
+    private func send(_ frame: DshJSON) async throws {
+        let task = try await socket()
+        let text = frame.encodedString()
+        try await task.send(.string(text))
+    }
+
+    private func finish(_ streamId: String, _ error: Error?) {
+        lock.lock()
+        let continuation = state.streams.removeValue(forKey: streamId)
+        lock.unlock()
+        continuation?.finish(throwing: error)
+    }
+
+    private func socket() async throws -> URLSessionWebSocketTask {
+        lock.lock()
+        let existing = state.opened ? state.task : nil
+        let needsCreate = state.task == nil
+        lock.unlock()
+        if let existing { return existing }
+
+        if needsCreate {
+            guard var components = URLComponents(url: client.origin, resolvingAgainstBaseURL: false) else {
+                throw DshEngineError(code: "WS_URL", message: "主机地址无效")
+            }
+            components.scheme = components.scheme == "https" ? "wss" : "ws"
+            components.path = "/api/remote.mux"
+            let request = client.request(try components.url ?? client.origin)
+            let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+            let task = session.webSocketTask(with: request)
+            task.maximumMessageSize = 64 * 1024 * 1024      // long snapshots are big
+            lock.lock(); state.task = task; lock.unlock()
+            task.resume()
+            receive(on: task)
+        }
+
+        try await withCheckedThrowingContinuation { continuation in
+            lock.lock()
+            if state.opened {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                state.waiters.append(continuation)
+                lock.unlock()
+            }
+        }
+        lock.lock()
+        let task = state.task
+        lock.unlock()
+        guard let task else { throw DshEngineError(code: "WS_CLOSED", message: "连接已断开") }
+        return task
+    }
+
+    private func receive(on task: URLSessionWebSocketTask) {
+        task.receive { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case let .success(message):
+                let data: Data
+                switch message {
+                case let .string(text): data = Data(text.utf8)
+                case let .data(bytes): data = bytes
+                @unknown default: data = Data()
+                }
+                if let frame = try? DshJSON.parse(data) { self.dispatch(frame) }
+                self.receive(on: task)
+            case let .failure(error):
+                self.drop(task, error)
+            }
+        }
+    }
+
+    private func dispatch(_ frame: DshJSON) {
+        guard let streamId = frame["streamId"].string else { return }
+        switch frame["type"].string {
+        case "item":
+            lock.lock()
+            let continuation = state.streams[streamId]
+            lock.unlock()
+            continuation?.yield(frame["value"])
+        case "end":
+            finish(streamId, nil)
+        case "error":
+            let error = frame["error"]
+            finish(streamId, DshEngineError(
+                code: error["code"].string,
+                message: error["message"].string ?? "流读取失败",
+                detail: error
+            ))
+        default:
+            break
+        }
+    }
+
+    /// The socket closed: end every stream on it; the next `open` reconnects.
+    private func drop(_ task: URLSessionWebSocketTask, _ error: Error) {
+        lock.lock()
+        guard state.task === task else { lock.unlock(); return }
+        state.task = nil
+        state.opened = false
+        let streams = Array(state.streams.values)
+        state.streams.removeAll()
+        let waiting = state.waiters
+        state.waiters.removeAll()
+        lock.unlock()
+
+        streams.forEach { $0.finish(throwing: error) }
+        waiting.forEach { $0.resume(throwing: error) }
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didOpenWithProtocol protocol: String?
+    ) {
+        lock.lock()
+        state.opened = true
+        let waiting = state.waiters
+        state.waiters.removeAll()
+        lock.unlock()
+        waiting.forEach { $0.resume() }
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        webSocketTask: URLSessionWebSocketTask,
+        didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
+        reason: Data?
+    ) {
+        drop(webSocketTask, DshEngineError(code: "WS_CLOSED", message: "连接已断开"))
+    }
+}
+
+
+// ===== from DshKit/SessionEvent.swift =====
+
+/// One committed Session log entry: what the host hands out as `{type:"event", event}`.
+public struct DshSessionEvent: Sendable, Identifiable {
+    public let type: String
+    public let seq: Int
+    public let time: Date
+    public let data: DshJSON
+    /// Canonical placement of a current-surface event. Anything but `append` rewrites history.
+    public let surfaceOp: DshJSON
+
+    public var id: Int { seq }
+    /// Only append-origin events grow the conversation; replacements and pruning must be skipped.
+    public var isAppend: Bool { surfaceOp.isNull || surfaceOp.string == "append" }
+
+    public init(type: String, seq: Int, time: Date, data: DshJSON, surfaceOp: DshJSON = .null) {
+        self.type = type
+        self.seq = seq
+        self.time = time
+        self.data = data
+        self.surfaceOp = surfaceOp
+    }
+
+    /// Decode one raw event object.
+    public init?(_ json: DshJSON) {
+        guard let type = json["type"].string else { return nil }
+        self.type = type
+        self.seq = json["seq"].int ?? 0
+        self.time = Date(timeIntervalSince1970: (json["time"].double ?? 0) / 1000)
+        self.data = json["data"]
+        self.surfaceOp = json["surfaceOp"]
+    }
+}
+
+/// The opening snapshot of `session/follow`.
+public struct DshSessionSnapshot: Sendable {
+    public let cursor: Int
+    public let records: [DshSessionEvent]
+    public let hasMore: Bool
+    public let projections: DshJSON
+
+    public init?( _ json: DshJSON) {
+        guard json["type"].string == "snapshot" else { return nil }
+        cursor = json["cursor"].int ?? 0
+        hasMore = json["hasMore"].bool ?? false
+        projections = json["projections"]
+        records = json["records"].array.compactMap { DshSessionEvent($0["event"]) }
+    }
+}
+
+/// One process-local assistant frame (`assistantStream: true`): token-level preview.
+public struct DshAssistantFrame: Sendable {
+    public enum Kind: Sendable { case start, chunk, end, unknown }
+    public let kind: Kind
+    public let attemptId: String
+    public let revision: Int
+    public let index: Int?
+    /// Present on `chunk`: the provider's raw delta.
+    public let chunk: DshJSON
+    /// On `end`: `committed` (a durable `assistant/message` follows) or `abandoned`.
+    public let outcome: String?
+
+    public init?(_ json: DshJSON) {
+        switch json["type"].string {
+        case "start": kind = .start
+        case "chunk": kind = .chunk
+        case "end": kind = .end
+        default: kind = .unknown
+        }
+        attemptId = json["attemptId"].string ?? ""
+        revision = json["revision"].int ?? 0
+        index = json["index"].int
+        chunk = json["chunk"]
+        outcome = json["outcome"]["kind"].string
+    }
+
+    /// Best-effort text of one delta. Provider deltas differ; an unknown shape is simply ignored.
+    public var textDelta: String? {
+        if let direct = chunk["text"].string ?? chunk["textDelta"].string { return direct }
+        let delta = chunk["delta"]
+        if !delta.isNull {
+            if let text = delta.string { return text }
+            if let text = delta["text"].string { return text }
+        }
+        let content = chunk["content"].array
+        if !content.isEmpty {
+            return content.compactMap { $0["text"].string }.joined()
+        }
+        return nil
+    }
+
+    public var isReasoning: Bool {
+        let marker = (chunk["type"].string ?? "") + (chunk["delta"]["type"].string ?? "")
+        return marker.contains("reasoning") || marker.contains("thinking")
+    }
+}
+
+/// One item pulled off `session/follow`.
+public enum DshFollowFrame: Sendable {
+    case snapshot(DshSessionSnapshot)
+    case event(DshSessionEvent)
+    case assistant(DshAssistantFrame)
+    case unknown(DshJSON)
+
+    public init(_ value: DshJSON) {
+        if let snapshot = DshSessionSnapshot(value) { self = .snapshot(snapshot); return }
+        switch value["type"].string {
+        case "event":
+            if let event = DshSessionEvent(value["event"]) { self = .event(event); return }
+        case "assistant-stream":
+            if let frame = DshAssistantFrame(value["frame"]) { self = .assistant(frame); return }
+        default:
+            break
+        }
+        self = .unknown(value)
+    }
+}
+
+
+// ===== from DshKit/DshEngine.swift =====
+
+/// The eleven calls a chat client actually needs, plus the follow stream.
+/// Everything else in the engine's API surface (`docs/api-schemas.json`) is optional for a first app.
+public actor DshEngine {
+    public enum PromptMode: String, Sendable {
+        case queue
+        case steer
+    }
+
+    public let origin: URL
+    private let client: DshEngineClient
+    private let mux: DshStreamMux
+    private var authenticated = false
+    private var token: String?
+
+    public init(origin: URL, token: String? = nil) {
+        self.origin = origin
+        self.token = token
+        self.client = DshEngineClient(origin: origin)
+        self.mux = DshStreamMux(client: client)
+    }
+
+    public func authenticate() async throws {
+        guard !authenticated else { return }
+        try await client.authenticate(token: token)
+        authenticated = true
+    }
+
+    public func updateToken(_ token: String?) async throws {
+        self.token = token
+        authenticated = false
+        try await authenticate()
+    }
+
+    // MARK: - Sessions
+
+    public func sessions() async throws -> [DshSessionSummary] {
+        try await authenticate()
+        let value = try await client.call("session/list", ["_request": [:]])
+        // The host has used both a bare array and an object with a `sessions` field across versions.
+        let rows = value.array.isEmpty ? value["sessions"].array : value.array
+        return rows.compactMap { row in
+            guard let id = row["id"].string ?? row["sessionId"].string else { return nil }
+            return DshSessionSummary(
+                id: id,
+                title: row["title"].string ?? "新会话",
+                workspaceId: row["workspaceId"].string,
+                updatedAt: row["updatedAt"].double.map { Date(timeIntervalSince1970: $0 / 1000) },
+                isRunning: row["running"].bool ?? row["isRunning"].bool ?? false
+            )
+        }
+    }
+
+    @discardableResult
+    public func createSession(
+        workspaceId: String? = nil,
+        cwd: String? = nil,
+        agentPreset: String? = nil
+    ) async throws -> String {
+        try await authenticate()
+        var request: DshJSON = [:]
+        if let workspaceId { request = request.setting("workspaceId", .string(workspaceId)) }
+        if let cwd { request = request.setting("cwd", .string(cwd)) }
+        if let agentPreset { request = request.setting("agentPreset", .string(agentPreset)) }
+
+        let value = try await client.call("session/create", ["request": request])
+        if let id = value.string { return id }
+        if let id = value["sessionId"].string ?? value["id"].string { return id }
+        throw DshEngineError(code: "session/create", message: "引擎没有返回会话 id", detail: value)
+    }
+
+    /// One backwards history page. `beforeSeq` is exclusive; pass `nil` for the newest page.
+    public func page(
+        sessionId: String,
+        beforeSeq: Int? = nil,
+        maxMessages: Int = 200,
+        minTurns: Int = 2
+    ) async throws -> (events: [DshSessionEvent], hasMore: Bool) {
+        try await authenticate()
+        var request: DshJSON = [
+            "address": ["kind": "session", "sessionId": .string(sessionId)],
+            "maxMessages": .number(Double(maxMessages)),
+            "turnWindow": ["minMessages": .number(Double(minTurns)), "minTurns": .number(Double(minTurns))],
+        ]
+        if let beforeSeq { request = request.setting("beforeSeq", .number(Double(beforeSeq))) }
+
+        let value = try await client.call("session/page", ["request": request])
+        let events = value["records"].array.compactMap { record -> DshSessionEvent? in
+            let wrapped = record["event"]
+            return DshSessionEvent(wrapped.isNull ? record : wrapped)
+        }
+        return (events, value["hasMore"].bool ?? false)
+    }
+
+    // MARK: - Turns
+
+    public func prompt(sessionId: String, text: String, mode: PromptMode = .queue) async throws {
+        try await authenticate()
+        try await client.call("session/prompt", ["request": [
+            "requestId": .string(UUID().uuidString.lowercased()),
+            "sessionId": .string(sessionId),
+            "mode": .string(mode.rawValue),
+            "content": .array([["type": "text", "text": .string(text)]]),
+            "clientTimeZone": .string(TimeZone.current.identifier),
+        ]])
+    }
+
+    public func cancel(sessionId: String) async throws {
+        try await authenticate()
+        try await client.call("session/cancel", ["request": ["sessionId": .string(sessionId)]])
+    }
+
+    public func rename(sessionId: String, title: String) async throws {
+        try await authenticate()
+        try await client.call("session/rename", ["request": [
+            "sessionId": .string(sessionId),
+            "title": .string(title),
+        ]])
+    }
+
+    // MARK: - Questions
+
+    // MARK: - Models
+
+    public func modelCatalog() async throws -> DshJSON {
+        try await authenticate()
+        return try await client.call("session/modelCatalog")
+    }
+
+    public func selectModel(sessionId: String, provider: String, model: String, reasoningEffort: String? = nil) async throws {
+        try await authenticate()
+        var request: DshJSON = [
+            "sessionId": .string(sessionId),
+            "provider": .string(provider),
+            "model": .string(model),
+        ]
+        if let reasoningEffort { request = request.setting("reasoningEffort", .string(reasoningEffort)) }
+        try await client.call("session/selectModel", ["request": request])
+    }
+
+    // MARK: - Follow
+
+    /// Follow one Session. The opening snapshot carries the recent history, then committed events
+    /// and (optionally) live assistant preview frames arrive in order.
+    ///
+    /// The caller is responsible for reconnecting after an error; reconnect with a short backoff.
+    public func follow(
+        sessionId: String,
+        assistantStream: Bool = true,
+        maxMessages: Int = 500
+    ) async throws -> AsyncThrowingStream<DshFollowFrame, Error> {
+        try await authenticate()
+        let raw = mux.open("session/follow", ["request": [
+            "address": ["kind": "session", "sessionId": .string(sessionId)],
+            "assistantStream": .bool(assistantStream),
+            "maxMessages": .number(Double(maxMessages)),
+            "turnWindow": ["minMessages": 50, "minTurns": 2],
+        ]])
+        return AsyncThrowingStream<DshFollowFrame, Error> { continuation in
+            let task = Task {
+                do {
+                    for try await value in raw { continuation.yield(DshFollowFrame(value)) }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+}
+
+
+// ===== session summary (from DshKit/ChatModel.swift) =====
+public struct DshSessionSummary: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let workspaceId: String?
+    public let updatedAt: Date?
+    public let isRunning: Bool
+
+    public init(id: String, title: String, workspaceId: String? = nil, updatedAt: Date? = nil, isRunning: Bool = false) {
+        self.id = id
+        self.title = title
+        self.workspaceId = workspaceId
+        self.updatedAt = updatedAt
+        self.isRunning = isRunning
+    }
+}
+
+
+// MARK: - DSH Engine Bridge
+//
+// When DSH mode is enabled (Settings → DSH Engine), a chat turn is driven by a
+// DSH host instead of the built-in agent loop: the host owns the model, tools
+// and the loop, and speaks HTTP RPC + a multiplexed WebSocket (DshEngine in
+// dsh_support above). OpenMinis only renders its session events.
+
+enum DshBridgeError: LocalizedError {
+    case notConfigured
+
+    var errorDescription: String? {
+        switch self {
+        case .notConfigured:
+            return "DSH engine is not configured. Open Settings → DSH Engine and enter the host URL and token."
+        }
+    }
+}
+
+enum DshConfig {
+    static let enabledKey = "dsh.enabled"
+    static let originKey = "dsh.origin"
+    static let tokenKey = "dsh.token"
+    static let sessionMapKey = "dsh.sessionMap"
+
+    static var isEnabled: Bool { UserDefaults.standard.bool(forKey: enabledKey) }
+    static var origin: String {
+        (UserDefaults.standard.string(forKey: originKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    static var token: String {
+        (UserDefaults.standard.string(forKey: tokenKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func mappedSession(for key: String) -> String? {
+        (UserDefaults.standard.dictionary(forKey: sessionMapKey) as? [String: String])?[key]
+    }
+
+    static func setMappedSession(_ dshSid: String, for key: String) {
+        var map = (UserDefaults.standard.dictionary(forKey: sessionMapKey) as? [String: String]) ?? [:]
+        map[key] = dshSid
+        UserDefaults.standard.set(map, forKey: sessionMapKey)
+    }
+}
+
+@MainActor
+final class DshRuntime {
+    static let shared = DshRuntime()
+    private var engine: DshEngine?
+    private var configKey = ""
+
+    func currentEngine() -> DshEngine? {
+        let origin = DshConfig.origin
+        guard !origin.isEmpty, let url = URL(string: origin), url.scheme != nil else { return nil }
+        let token = DshConfig.token.isEmpty ? nil : DshConfig.token
+        let key = origin + "|" + DshConfig.token
+        if key != configKey || engine == nil {
+            configKey = key
+            engine = DshEngine(origin: url, token: token)
+        }
+        return engine
+    }
+
+    func reset() {
+        engine = nil
+        configKey = ""
+    }
+}
+
+extension AIChatViewModel {
+    /// Entry point replacing the direct runAgentLoop calls in AIChatViewModel+Send:
+    /// DSH mode swaps the engine, everything else stays the built-in loop.
+    func runTurnLoop(resumingAt existingMsgIdx: Int? = nil, committedBlocks: Int? = nil) async throws {
+        if DshConfig.isEnabled {
+            try await runDshLoop()
+        } else {
+            try await runAgentLoop(resumingAt: existingMsgIdx, committedBlocks: committedBlocks)
+        }
+    }
+
+    /// DSH drives the agent loop; we render its session events into the chat.
+    func runDshLoop() async throws {
+        // Append the assistant bubble first so the error epilogue can attach to it.
+        let assistant = ChatMessage(role: .assistant, content: "")
+        assistant.isAwaitingModelResponse = true
+        messages.append(assistant)
+        scrollToBottomSignal.send()
+
+        guard let engine = DshRuntime.shared.currentEngine() else {
+            throw DshBridgeError.notConfigured
+        }
+
+        let text = messages.last(where: { $0.role == .user })?.content ?? ""
+        let omKey = sessionId ?? "default"
+
+        var activeSession: String?
+        var toolBlocks: [String: AssistantBlock] = [:]
+        var liveText: AssistantBlock?
+        var liveThinking: AssistantBlock?
+        var sawTurnEnd = false
+
+        func dropLivePreview() {
+            if let b = liveText {
+                assistant.blocks.removeAll { $0 === b }
+                liveText = nil
+            }
+            if let b = liveThinking {
+                assistant.blocks.removeAll { $0 === b }
+                liveThinking = nil
+            }
+        }
+
+        do {
+            try await engine.authenticate()
+
+            let dshSid: String
+            if let mapped = DshConfig.mappedSession(for: omKey) {
+                dshSid = mapped
+            } else {
+                dshSid = try await engine.createSession()
+                DshConfig.setMappedSession(dshSid, for: omKey)
+            }
+            activeSession = dshSid
+
+            let stream = try await engine.follow(sessionId: dshSid, assistantStream: true)
+            // Give the follow stream a moment to attach before the prompt is queued,
+            // so no early event can land before the snapshot cursor.
+            try await Task.sleep(nanoseconds: 300_000_000)
+            try await engine.prompt(sessionId: dshSid, text: text)
+
+            for try await frame in stream {
+                try Task.checkCancellation()
+
+                switch frame {
+                case .snapshot:
+                    continue
+
+                case .assistant(let f):
+                    switch f.kind {
+                    case .start:
+                        dropLivePreview()
+                    case .chunk:
+                        guard let delta = f.textDelta else { continue }
+                        if f.isReasoning {
+                            if liveThinking == nil {
+                                let b = AssistantBlock(kind: .thinking, content: "")
+                                assistant.blocks.append(b)
+                                liveThinking = b
+                            }
+                            liveThinking?.content += delta
+                        } else {
+                            if liveText == nil {
+                                let b = AssistantBlock(kind: .text, content: "")
+                                assistant.blocks.append(b)
+                                liveText = b
+                            }
+                            liveText?.content += delta
+                        }
+                    case .end:
+                        if f.outcome == "abandoned" { dropLivePreview() }
+                    default:
+                        break
+                    }
+
+                case .event(let ev):
+                    guard ev.isAppend else { continue }
+                    switch ev.type {
+                    case "assistant/message":
+                        dropLivePreview()
+                        Self.dshApplyAssistantMessage(ev, to: assistant, toolBlocks: &toolBlocks)
+                    case "tool/result":
+                        Self.dshApplyToolResult(ev, toolBlocks: toolBlocks)
+                    case "turn/end":
+                        let reason = ev.data["reason"]
+                        let kind = reason["kind"].string ?? "completed"
+                        if kind != "completed" && kind != "max-tokens" && kind != "aborted" {
+                            assistant.error = reason["error"]["message"].string ?? "DSH turn ended: \(kind)"
+                        }
+                        sawTurnEnd = true
+                    default:
+                        break
+                    }
+
+                case .unknown:
+                    continue
+                }
+
+                if sawTurnEnd { break }
+            }
+        } catch is CancellationError {
+            if let sid = activeSession {
+                let eng = engine
+                Task { try? await eng.cancel(sessionId: sid) }
+            }
+            throw CancellationError()
+        }
+
+        dropLivePreview()
+        assistant.isAwaitingModelResponse = false
+        for block in assistant.blocks where block.toolStatus == .running {
+            block.toolStatus = .cancelled
+        }
+        let joined = assistant.blocks.filter { $0.kind == .text }.map { $0.content }.joined()
+        if !joined.isEmpty { assistant.content = joined }
+
+        logger.info("🟣DSH turn finished session=\(self.sessionId ?? "nil") blocks=\(assistant.blocks.count) ended=\(sawTurnEnd)")
+    }
+
+    static func dshApplyAssistantMessage(_ ev: DshSessionEvent, to assistant: ChatMessage, toolBlocks: inout [String: AssistantBlock]) {
+        let content = ev.data["message"]["content"].array
+        for part in content {
+            switch part["type"].string {
+            case "text":
+                guard let t = part["text"].string, !t.isEmpty else { continue }
+                assistant.blocks.append(AssistantBlock(kind: .text, content: t))
+            case "reasoning":
+                guard let t = part["text"].string, !t.isEmpty else { continue }
+                assistant.blocks.append(AssistantBlock(kind: .thinking, content: t))
+            case "tool-call":
+                let callID = part["id"].string ?? UUID().uuidString
+                let name = part["name"].string ?? "tool"
+                let args: String
+                if let s = part["arguments"].string {
+                    args = s
+                } else {
+                    args = part["arguments"].encodedString()
+                }
+                let kind = blockKind(forDshTool: name, argsJSON: args)
+                let block = AssistantBlock(kind: kind, content: "", toolStatus: .running, toolUseId: callID)
+                block.toolInputArgs = args
+                block.toolStartTime = Date()
+                assistant.blocks.append(block)
+                toolBlocks[callID] = block
+            default:
+                break
+            }
+        }
+        let usage = ev.data["usage"]
+        if usage["inputTokens"].int != nil {
+            var u = TokenUsage()
+            u.inputTokens = usage["inputTokens"].int ?? 0
+            u.outputTokens = usage["outputTokens"].int ?? 0
+            u.cacheReadTokens = usage["cacheReadTokens"].int ?? 0
+            u.cacheCreationTokens = usage["cacheWriteTokens"].int ?? 0
+            assistant.usage = u
+        }
+        assistant.isAwaitingModelResponse = true
+    }
+
+    static func dshApplyToolResult(_ ev: DshSessionEvent, toolBlocks: [String: AssistantBlock]) {
+        let message = ev.data["message"]
+        let callID = message["toolCallId"].string ?? message["source"]["callId"].string ?? ""
+        guard let block = toolBlocks[callID] else { return }
+        let text = message["content"].array.compactMap { $0["text"].string }.joined()
+        block.content = text
+        let isError = message["isError"].bool ?? false
+        block.toolStatus = isError ? .failed(message: text) : .success
+        if let start = block.toolStartTime {
+            block.toolDuration = Date().timeIntervalSince(start)
+        }
+    }
+
+    static func blockKind(forDshTool name: String, argsJSON: String) -> AssistantBlockKind {
+        let args = ((try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8))) as? [String: Any]) ?? [:]
+        switch name {
+        case "bash", "shell":
+            return .shellTool(command: args["command"] as? String ?? args["cmd"] as? String ?? "")
+        case "read", "read_file":
+            return .fileReadTool(path: args["path"] as? String ?? args["file_path"] as? String ?? "")
+        case "write", "write_file":
+            return .fileWriteTool(path: args["path"] as? String ?? args["file_path"] as? String ?? "")
+        case "edit", "edit_file":
+            return .fileEditTool(path: args["path"] as? String ?? args["file_path"] as? String ?? "")
+        case "read_image":
+            return .readImageTool(path: args["path"] as? String ?? "")
+        default:
+            return .info
+        }
     }
 }
