@@ -26,9 +26,14 @@ jobs:
           xcodebuild -version
           xcodebuild -showsdks | grep -i iphoneos || true
 
+      - name: Setup Go 1.25 (rclone's go-json-experiment needs <1.27)
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+
       - name: Install build tools
         run: |
-          brew install ninja llvm lld libarchive pkg-config go
+          brew install ninja llvm lld libarchive pkg-config
           brew install meson
           xcodebuild -downloadComponent MetalToolchain || true
 
