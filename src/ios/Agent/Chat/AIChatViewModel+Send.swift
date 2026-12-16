@@ -2632,12 +2632,26 @@ final class DshLocalEngine {
                 linuxPrefix: Self.linuxSharedDir)
         }
 
-        if token == nil {
-            var command = "cd \(Self.linuxSharedDir) && "
-            if needsExtract {
-                command += "rm -rf dsh-engine && tar xzf dsh-engine.tar.gz && rm -f dsh-engine.tar.gz && "
+        // Stage 1: unpack the payload as its own command, with its own (long)
+        // timeout, so a slow unpack can't eat the server's timeout budget and
+        // its failure output is visible.
+        if needsExtract && token == nil {
+            let extractCommand = "cd \(Self.linuxSharedDir) && rm -rf dsh-engine && tar xzf dsh-engine.tar.gz && rm -f dsh-engine.tar.gz"
+            let r = try await ISHExecutionCoordinator.shared.execute(
+                sessionId: "dsh-engine",
+                command: extractCommand,
+                timeout: 900,
+                ownerId: "dsh-engine",
+                lineCallback: { _ in },
+                pidCallback: { _ in }
+            )
+            if r.exitCode != 0 {
+                throw LocalEngineError.startFailed("unpack failed (code \(r.exitCode)): \(Self.tailText(r.output))")
             }
-            command += "cd \(Self.linuxDir)/dsh && DSH_HOME=\(Self.linuxDir)/home "
+        }
+
+        if token == nil {
+            var command = "cd \(Self.linuxDir)/dsh && DSH_HOME=\(Self.linuxDir)/home "
             let apiKey = DshConfig.deepseekKey
             if !apiKey.isEmpty {
                 command += "DEEPSEEK_API_KEY=\(shellQuote(apiKey)) "
@@ -2650,7 +2664,7 @@ final class DshLocalEngine {
                     let result = try await ISHExecutionCoordinator.shared.execute(
                         sessionId: "dsh-engine",
                         command: command,
-                        timeout: nil,
+                        timeout: 7 * 24 * 3600,
                         ownerId: "dsh-engine",
                         lineCallback: { line in
                             Task { @MainActor in self?.handleLine(line) }
@@ -2660,7 +2674,7 @@ final class DshLocalEngine {
                     if result.exitCode != 0 {
                         Task { @MainActor in
                             if self?.token == nil {
-                                self?.startFailure = "engine exited with code \(result.exitCode)"
+                                self?.startFailure = "engine exited (code \(result.exitCode)): \(Self.tailText(result.output))"
                             }
                         }
                     }
@@ -2670,7 +2684,7 @@ final class DshLocalEngine {
             }
 
             var ticks = 0
-            while token == nil && ticks < 800 {
+            while token == nil && ticks < 1800 {
                 if let f = startFailure { throw LocalEngineError.startFailed(f) }
                 try await Task.sleep(nanoseconds: 500_000_000)
                 ticks += 1
@@ -2685,6 +2699,12 @@ final class DshLocalEngine {
         let eng = DshEngine(origin: url, token: tok)
         engine = eng
         return eng
+    }
+
+    private static func tailText(_ s: String, _ n: Int = 260) -> String {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return "(no output)" }
+        return t.count > n ? "..." + String(t.suffix(n)) : t
     }
 
     private func handleLine(_ line: String) {
