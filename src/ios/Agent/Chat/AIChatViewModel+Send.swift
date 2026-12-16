@@ -2761,7 +2761,8 @@ final class DshLocalEngine {
         let fm = FileManager.default
         let nodePath = hostEngineDir.appendingPathComponent("node").path
         let binPath = hostEngineDir.appendingPathComponent("dsh/lib/bin.js").path
-        let needsExtract = !(fm.fileExists(atPath: nodePath) && fm.fileExists(atPath: binPath))
+        let libgccPath = hostEngineDir.appendingPathComponent("libgcc_s.so.1").path
+        let needsExtract = !(fm.fileExists(atPath: nodePath) && fm.fileExists(atPath: binPath) && fm.fileExists(atPath: libgccPath))
 
         if needsExtract {
             let payloadPath = hostPayloadFile.path
@@ -2810,7 +2811,7 @@ final class DshLocalEngine {
         }
 
         if token == nil {
-            var command = "cd \(Self.linuxDir)/dsh && DSH_HOME=\(Self.linuxDir)/home "
+            var command = "cd \(Self.linuxDir)/dsh && LD_LIBRARY_PATH=\(Self.linuxDir) DSH_HOME=\(Self.linuxDir)/home "
             let apiKey = DshProviderBridge.deepSeekAPIKey()
             if !apiKey.isEmpty {
                 command += "DEEPSEEK_API_KEY=\(shellQuote(apiKey)) "
