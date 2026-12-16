@@ -2636,7 +2636,7 @@ final class DshLocalEngine {
         // timeout, so a slow unpack can't eat the server's timeout budget and
         // its failure output is visible.
         if needsExtract && token == nil {
-            let extractCommand = "cd \(Self.linuxSharedDir) && rm -rf dsh-engine && tar xzf dsh-engine.tar.gz && rm -f dsh-engine.tar.gz"
+            let extractCommand = "cd \(Self.linuxSharedDir) && tar xzf dsh-engine.tar.gz"
             let r = try await ISHExecutionCoordinator.shared.execute(
                 sessionId: "dsh-engine",
                 command: extractCommand,
