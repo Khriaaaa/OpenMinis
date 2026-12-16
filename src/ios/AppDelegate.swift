@@ -84,6 +84,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         // node and the local proxy entry if the user turned them on. It waits
         // for the device to be unlocked (the node key is FileProtectionComplete).
         Task { @MainActor in NetworkHub.shared.bootstrap() }
+        // S14: warm the built-in engine in the background (idempotent, no UI).
+        Task { @MainActor in DshLocalEngine.shared.prewarm() }
         // [T-user-ask] Register the answer categories and lifecycle observers
         // before any notification response can arrive, then resume any ask
         // left behind by a killed process (§12.4).

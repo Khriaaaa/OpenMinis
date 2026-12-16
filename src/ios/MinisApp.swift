@@ -505,6 +505,8 @@ struct MinisApp: App {
     private func handleScenePhaseChange(_ phase: ScenePhase) {
         switch phase {
         case .active:
+            // S14: pre-warm the built-in engine in the background (idempotent, no UI).
+            Task { @MainActor in DshLocalEngine.shared.prewarm() }
             // [T-soul-diag] Cache against SOUL.md each time the app comes to
             // the front; logged when it differs from last time.
             // [FIX-261019-19] …and refreshed when the disk names someone else.

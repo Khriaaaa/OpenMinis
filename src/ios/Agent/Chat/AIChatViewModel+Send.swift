@@ -349,7 +349,7 @@ extension AIChatViewModel {
                 logger.info("📎[SEND-ASYNC] attachment[\(i)] kind=\(String(describing: attachment.kind)) file=\(attachment.fileName) cacheExists=\(fileExists)")
 
                 guard fileExists else {
-                    logger.error("📎[SEND-ASYNC]   FAILED — source missing at \(attachment.cacheURL.path)")
+                    logger.warning("📎[SEND-ASYNC]   FAILED — source missing at \(attachment.cacheURL.path)")
                     continue
                 }
 
@@ -375,7 +375,7 @@ extension AIChatViewModel {
                 do {
                     try fm.copyItem(at: attachment.cacheURL, to: destURL)
                 } catch {
-                    logger.error("📎[SEND-ASYNC]   FAILED to copy \(attachment.cacheURL.lastPathComponent) → \(destURL.path): \(error.localizedDescription)")
+                    logger.warning("📎[SEND-ASYNC]   FAILED to copy \(attachment.cacheURL.lastPathComponent) → \(destURL.path): \(error.localizedDescription)")
                     continue
                 }
                 try? fm.setAttributes([.creationDate: fileDate, .modificationDate: fileDate], ofItemAtPath: destURL.path)
@@ -391,7 +391,7 @@ extension AIChatViewModel {
                 // loading them here is bounded and safe.
                 guard attachment.kind == .image else { continue }
                 guard let data = try? Data(contentsOf: attachment.cacheURL) else {
-                    logger.error("📎[SEND-ASYNC]   image load failed (kept on disk) \(attachment.cacheURL.path)")
+                    logger.warning("📎[SEND-ASYNC]   image load failed (kept on disk) \(attachment.cacheURL.path)")
                     continue
                 }
 
@@ -593,9 +593,9 @@ extension AIChatViewModel {
                 self.finishStoppedTurn()
             } catch {
                 let rawDesc = String(describing: error)
-                logger.error("Agent loop error: \(rawDesc)")
+                logger.warning("Agent loop error: \(rawDesc)")
                 if let llmErr = error as? LLMError {
-                    logger.error("Agent loop LLMError detail: \(llmErr.errorDescription ?? "nil")")
+                    logger.warning("Agent loop LLMError detail: \(llmErr.errorDescription ?? "nil")")
                 }
                 if self.turnWasStopped {   // [T-stop-queued-cancel-error]
                     self.finishStoppedTurn()
@@ -814,9 +814,9 @@ extension AIChatViewModel {
                 self.finishStoppedTurn()
             } catch {
                 let rawDesc = String(describing: error)
-                logger.error("Agent loop error (retry): \(rawDesc)")
+                logger.warning("Agent loop error (retry): \(rawDesc)")
                 if let llmErr = error as? LLMError {
-                    logger.error("Agent loop LLMError detail: \(llmErr.errorDescription ?? "nil")")
+                    logger.warning("Agent loop LLMError detail: \(llmErr.errorDescription ?? "nil")")
                 }
                 if self.turnWasStopped {   // [T-stop-queued-cancel-error]
                     self.finishStoppedTurn()
@@ -958,9 +958,9 @@ extension AIChatViewModel {
                 self.finishStoppedTurn()
             } catch {
                 let rawDesc = String(describing: error)
-                logger.error("Agent loop error (resume): \(rawDesc)")
+                logger.warning("Agent loop error (resume): \(rawDesc)")
                 if let llmErr = error as? LLMError {
-                    logger.error("Agent loop LLMError detail: \(llmErr.errorDescription ?? "nil")")
+                    logger.warning("Agent loop LLMError detail: \(llmErr.errorDescription ?? "nil")")
                 }
                 if self.turnWasStopped {   // [T-stop-queued-cancel-error]
                     self.finishStoppedTurn()
@@ -1081,7 +1081,7 @@ extension AIChatViewModel {
                 self.finishStoppedTurn()
             } catch {
                 let rawDesc = String(describing: error)
-                logger.error("Agent loop error (orphan-tail resume): \(rawDesc)")
+                logger.warning("Agent loop error (orphan-tail resume): \(rawDesc)")
                 if self.turnWasStopped {   // [T-stop-queued-cancel-error]
                     self.finishStoppedTurn()
                 } else {
@@ -2177,7 +2177,7 @@ public actor DshEngine {
 
     public func modelCatalog() async throws -> DshJSON {
         try await authenticate()
-        return try await client.call("session/modelCatalog")
+        return try await client.call("models/catalog")
     }
 
     public func selectModel(sessionId: String, provider: String, model: String, reasoningEffort: String? = nil) async throws {
@@ -2249,48 +2249,8 @@ public struct DshSessionSummary: Identifiable, Hashable, Sendable {
 // and the loop, and speaks HTTP RPC + a multiplexed WebSocket (DshEngine in
 // dsh_support above). OpenMinis only renders its session events.
 
-enum DshBridgeError: LocalizedError {
-    case notConfigured
-
-    var errorDescription: String? {
-        switch self {
-        case .notConfigured:
-            return "DSH engine is not configured. Open Settings → DSH Engine and enter the host URL and token."
-        }
-    }
-}
-
 enum DshConfig {
-    static let enabledKey = "dsh.enabled"
-    static let originKey = "dsh.origin"
-    static let tokenKey = "dsh.token"
     static let sessionMapKey = "dsh.sessionMap"
-    static let deepseekKeyKey = "dsh.deepseekKey"
-    static let modeKey = "dsh.engineMode"
-
-    static var isEnabled: Bool {
-        // DSH is the default engine in this build; an explicit toggle wins.
-        if UserDefaults.standard.object(forKey: enabledKey) == nil { return true }
-        return UserDefaults.standard.bool(forKey: enabledKey)
-    }
-    static var origin: String {
-        (UserDefaults.standard.string(forKey: originKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-    static var token: String {
-        (UserDefaults.standard.string(forKey: tokenKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    static var deepseekKey: String {
-        (UserDefaults.standard.string(forKey: deepseekKeyKey) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    static var mode: DshEngineMode {
-        get {
-            if let raw = UserDefaults.standard.string(forKey: modeKey), let m = DshEngineMode(rawValue: raw) { return m }
-            return .local
-        }
-        set { UserDefaults.standard.set(newValue.rawValue, forKey: modeKey) }
-    }
 
     static func mappedSession(for key: String) -> String? {
         (UserDefaults.standard.dictionary(forKey: sessionMapKey) as? [String: String])?[key]
@@ -2303,27 +2263,22 @@ enum DshConfig {
     }
 }
 
-@MainActor
-final class DshRuntime {
-    static let shared = DshRuntime()
-    private var engine: DshEngine?
-    private var configKey = ""
-
-    func currentEngine() -> DshEngine? {
-        let origin = DshConfig.origin
-        guard !origin.isEmpty, let url = URL(string: origin), url.scheme != nil else { return nil }
-        let token = DshConfig.token.isEmpty ? nil : DshConfig.token
-        let key = origin + "|" + DshConfig.token
-        if key != configKey || engine == nil {
-            configKey = key
-            engine = DshEngine(origin: url, token: token)
-        }
-        return engine
+/// DSH <-> native OpenMinis provider bridge: the DeepSeek API key comes from the
+/// native Providers -> DeepSeek instance (Keychain); there is no DSH-only key field.
+enum DshKeyBridge {
+    @MainActor
+    static func deepSeekInstance() -> ProviderInstance? {
+        ProviderConfigStore.shared.instances.first(where: { inst in
+            inst.providerType == .openAI &&
+            ((inst.customBaseURL ?? "").contains("api.deepseek.com") || inst.label.lowercased().contains("deepseek"))
+        })
     }
 
-    func reset() {
-        engine = nil
-        configKey = ""
+    @MainActor
+    static func deepSeekAPIKey() -> String {
+        guard let inst = deepSeekInstance() else { return "" }
+        let key = ProviderKeychainHelper.loadAPIKey(instanceId: inst.id) ?? ""
+        return key.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -2331,10 +2286,53 @@ extension AIChatViewModel {
     /// Entry point replacing the direct runAgentLoop calls in AIChatViewModel+Send:
     /// DSH mode swaps the engine, everything else stays the built-in loop.
     func runTurnLoop(resumingAt existingMsgIdx: Int? = nil, committedBlocks: Int? = nil) async throws {
-        if DshConfig.isEnabled {
-            try await runDshLoop()
-        } else {
-            try await runAgentLoop(resumingAt: existingMsgIdx, committedBlocks: committedBlocks)
+        // S14: DSH is the default (and only) engine.
+        try await runDshLoop()
+    }
+
+    /// Sync DSH's model catalog into the native DeepSeek provider's model entries so the
+    /// native model picker shows exactly what DSH can run; then tell DSH which bound entry to use.
+    @MainActor
+    func dshSyncModelCatalog(using engine: DshEngine, dshSessionId: String) async {
+        guard let catalog = try? await engine.modelCatalog() else { return }
+        let groups = catalog["groups"].array
+        let dflt = catalog["default"]
+        let defProvider = dflt["provider"].string ?? ""
+        let defModel = dflt["model"].string ?? ""
+
+        var providerByModel: [String: String] = [:]
+        for g in groups {
+            let pid = g["id"].string ?? ""
+            for m in g["models"].array {
+                guard let mid = m["id"].string, !mid.isEmpty else { continue }
+                if providerByModel[mid] == nil { providerByModel[mid] = pid }
+                if let inst = DshKeyBridge.deepSeekInstance() {
+                    let reasoningFlag: Bool? = m["reasoning"].isNull ? nil : true
+                    let mdl = LLMModel(id: mid, displayName: m["name"].string ?? mid, provider: "DeepSeek",
+                                       supportsReasoning: reasoningFlag)
+                    _ = ProviderConfigStore.shared.addEntry(ModelEntry(providerInstanceId: inst.id, model: mdl))
+                }
+            }
+        }
+
+        // If this session has no valid binding yet, bind the catalog default (native picker shows it selected).
+        if let sid = sessionId, let inst = DshKeyBridge.deepSeekInstance(), !defModel.isEmpty {
+            let ref = ProviderConfigStore.shared.binding(for: sid)?.primarySource.preferredReference
+            let hasValid = ref.map { r in ProviderConfigStore.shared.modelEntries.contains { $0.id == r } } ?? false
+            if !hasValid, let e = ProviderConfigStore.shared.modelEntries.first(where: { $0.id == "\(inst.id)/\(defModel)" }) {
+                ProviderConfigStore.shared.setBinding(
+                    SessionModelBinding(sessionId: sid,
+                                        primarySource: .directEntry(modelEntryId: e.uuid, compositeKey: e.id),
+                                        subModelSource: nil),
+                    for: sid)
+            }
+        }
+
+        // Tell DSH which model the native selection corresponds to.
+        if let entry = resolveCurrentEntry() {
+            let mid = entry.baseModel.id
+            let pid = providerByModel[mid] ?? defProvider
+            if !pid.isEmpty { try? await engine.selectModel(sessionId: dshSessionId, provider: pid, model: mid) }
         }
     }
 
@@ -2346,13 +2344,22 @@ extension AIChatViewModel {
         messages.append(assistant)
         scrollToBottomSignal.send()
 
+        // Same native check as the built-in agent loop: no configured model ->
+        // the standard "add a provider" error bubble.
+        guard resolveCurrentEntry() != nil else {
+            assistant.error = AppLocalized("No model configured. Add a provider in Settings.")
+            assistant.isAwaitingModelResponse = false
+            return
+        }
+
         let engine: DshEngine
-        if DshConfig.mode == .local {
+        do {
             engine = try await DshLocalEngine.shared.ensureEngine()
-        } else if let remote = DshRuntime.shared.currentEngine() {
-            engine = remote
-        } else {
-            throw DshBridgeError.notConfigured
+        } catch {
+            logger.warning("\u{1F7E3}DSH engine start failed: \(error.localizedDescription)")
+            assistant.error = AppLocalized("The server gave an unexpected response.")
+            assistant.isAwaitingModelResponse = false
+            return
         }
 
         let text = messages.last(where: { $0.role == .user })?.content ?? ""
@@ -2386,6 +2393,10 @@ extension AIChatViewModel {
                 DshConfig.setMappedSession(dshSid, for: omKey)
             }
             activeSession = dshSid
+
+            // Native model picker <-> DSH: mirror the DSH catalog into the native DeepSeek
+            // provider's model entries, then select the currently-bound entry in DSH.
+            await dshSyncModelCatalog(using: engine, dshSessionId: dshSid)
 
             let stream = try await engine.follow(sessionId: dshSid, assistantStream: true)
             // Give the follow stream a moment to attach before the prompt is queued,
@@ -2439,7 +2450,14 @@ extension AIChatViewModel {
                         let reason = ev.data["reason"]
                         let kind = reason["kind"].string ?? "completed"
                         if kind != "completed" && kind != "max-tokens" && kind != "aborted" {
-                            assistant.error = reason["error"]["message"].string ?? "DSH turn ended: \(kind)"
+                            let rawMsg = reason["error"]["message"].string ?? ""
+                            logger.warning("\u{1F7E3}DSH turn ended with error kind=\(kind) message=\(rawMsg)")
+                            let lower = rawMsg.lowercased()
+                            if lower.contains("missing_credential") || lower.contains("api key") || lower.contains("unauthor") || lower.contains("401") || lower.contains("auth") {
+                                assistant.error = AppLocalized("No model configured. Add a provider in Settings.")
+                            } else {
+                                assistant.error = AppLocalized("The server gave an unexpected response.")
+                            }
                         }
                         sawTurnEnd = true
                     default:
@@ -2458,6 +2476,9 @@ extension AIChatViewModel {
                 Task { try? await eng.cancel(sessionId: sid) }
             }
             throw CancellationError()
+        } catch {
+            logger.warning("\u{1F7E3}DSH loop error: \(error.localizedDescription)")
+            assistant.error = AppLocalized("The server gave an unexpected response.")
         }
 
         dropLivePreview()
@@ -2546,11 +2567,6 @@ extension AIChatViewModel {
 
 // MARK: - Built-in DSH engine (runs inside the app's iSH shell)
 
-enum DshEngineMode: String, CaseIterable {
-    case local
-    case remote
-}
-
 @MainActor
 final class DshLocalEngine {
     static let shared = DshLocalEngine()
@@ -2572,16 +2588,21 @@ final class DshLocalEngine {
         var errorDescription: String? {
             switch self {
             case .payloadMissing:
-                return "Built-in DSH engine payload is missing from this build (Minis.app/dsh-engine.tar.gz)."
+                return "The built-in engine files are missing from this build. Reinstall the app and try again."
             case .kernelNotBooted:
-                return "The built-in shell runtime is not ready yet. Try again in a moment."
+                return "The shell runtime is not ready yet. Try again in a moment."
             case .startFailed(let why):
-                return "Built-in DSH engine failed to start: \(why)"
+                return "The engine could not start. \(why)"
             }
         }
     }
 
     var isStarted: Bool { engine != nil }
+
+    /// Idempotent background warm-up (launch / foreground). Never surfaces UI errors.
+    func prewarm() {
+        Task(priority: .utility) { _ = try? await ensureEngine() }
+    }
 
     private var hostEngineDir: URL {
         AIChatViewModel.minisSharedPersistentDir.appendingPathComponent("dsh-engine", isDirectory: true)
@@ -2652,7 +2673,7 @@ final class DshLocalEngine {
 
         if token == nil {
             var command = "cd \(Self.linuxDir)/dsh && DSH_HOME=\(Self.linuxDir)/home "
-            let apiKey = DshConfig.deepseekKey
+            let apiKey = DshKeyBridge.deepSeekAPIKey()
             if !apiKey.isEmpty {
                 command += "DEEPSEEK_API_KEY=\(shellQuote(apiKey)) "
             }
