@@ -2175,6 +2175,13 @@ public actor DshEngine {
 
     // MARK: - Models
 
+    /// Raw RPC passthrough (settings/update, credentials/set, …) — authenticates first.
+    @discardableResult
+    public func rawCall(_ method: String, _ args: DshJSON) async throws -> DshJSON {
+        try await authenticate()
+        return try await client.call(method, args)
+    }
+
     public func modelCatalog() async throws -> DshJSON {
         try await authenticate()
         return try await client.call("models/catalog")
@@ -2265,20 +2272,139 @@ enum DshConfig {
 
 /// DSH <-> native OpenMinis provider bridge: the DeepSeek API key comes from the
 /// native Providers -> DeepSeek instance (Keychain); there is no DSH-only key field.
-enum DshKeyBridge {
-    @MainActor
-    static func deepSeekInstance() -> ProviderInstance? {
-        ProviderConfigStore.shared.instances.first(where: { inst in
-            inst.providerType == .openAI &&
-            ((inst.customBaseURL ?? "").contains("api.deepseek.com") || inst.label.lowercased().contains("deepseek"))
-        })
+/// DSH <-> OpenMinis providers bridge: maps every enabled native provider instance with a
+/// stored API key onto a DSH `llm-pi-ai` route named `om-<uuid-lowercased>` (no restart needed).
+enum DshProviderBridge {
+    struct Route {
+        let instanceId: String
+        let routeId: String
+        let api: String
+        let baseURL: String
+        let apiKeyEnv: String
+        let apiKey: String
     }
 
     @MainActor
+    static func routeId(for instanceId: String) -> String {
+        "om-" + instanceId.lowercased()
+    }
+
+    @MainActor
+    static func instanceId(fromRouteId rid: String) -> String? {
+        guard rid.lowercased().hasPrefix("om-") else { return nil }
+        let tail = String(rid.dropFirst(3))
+        return ProviderConfigStore.shared.instances.first(where: { $0.id.lowercased() == tail })?.id
+    }
+
+    /// OpenMinis ProviderType -> pi-ai wire protocol (nil = not supported by pi-ai).
+    private static func piAPI(for t: ProviderType) -> String? {
+        switch t {
+        case .openAI, .openRouter, .xAI, .kimiCode, .githubCopilot: return "openai-completions"
+        case .openAIResponses: return "openai-responses"
+        case .anthropic: return "anthropic-messages"
+        case .gemini: return "google-generative-ai"
+        default: return nil     // .antigravity / .unsupported: no pi-ai route
+        }
+    }
+
+    private static func defaultBaseURL(for t: ProviderType) -> String {
+        switch t {
+        case .anthropic: return "https://api.anthropic.com"
+        case .gemini: return "https://generativelanguage.googleapis.com/v1beta"
+        case .openRouter: return "https://openrouter.ai/api/v1"
+        case .xAI: return "https://api.x.ai/v1"
+        case .kimiCode: return "https://api.kimi.com/coding/v1"
+        case .githubCopilot: return "https://api.individual.githubcopilot.com"
+        default: return "https://api.openai.com/v1"
+        }
+    }
+
+    private static func apiKeyEnv(for instanceId: String) -> String {
+        "OM_" + instanceId.uppercased().replacingOccurrences(of: "-", with: "_") + "_API_KEY"
+    }
+
+    @MainActor
+    static func routes() -> [Route] {
+        var out: [Route] = []
+        for inst in ProviderConfigStore.shared.instances where inst.isEnabled {
+            guard let api = piAPI(for: inst.providerType) else { continue }
+            let key = (ProviderKeychainHelper.loadAPIKey(instanceId: inst.id) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !key.isEmpty else { continue }
+            let defBase = defaultBaseURL(for: inst.providerType)
+            let custom = (inst.customBaseURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let url = custom.isEmpty ? defBase : inst.resolvedBaseURL(default: defBase).url
+            out.append(Route(instanceId: inst.id, routeId: routeId(for: inst.id), api: api, baseURL: url,
+                             apiKeyEnv: apiKeyEnv(for: inst.id), apiKey: key))
+        }
+        return out
+    }
+
+    /// pi-ai model profiles for a provider: derived from the native ModelEntry list.
+    @MainActor
+    static func modelsJSON(for inst: ProviderInstance) -> DshJSON {
+        let entries = ProviderConfigStore.shared.modelEntries.filter { $0.providerInstanceId == inst.id && !$0.isHidden }
+        let arr: [DshJSON] = entries.map { e in
+            var m: DshJSON = ["id": .string(e.baseModel.id),
+                              "name": .string(e.overrides.displayName ?? e.baseModel.displayName)]
+            if let ctx = e.overrides.contextWindow ?? e.baseModel.contextWindow, ctx > 0 { m = m.setting("contextWindow", .number(Double(ctx))) }
+            if let mx = e.overrides.maxOutputTokens ?? e.baseModel.maxOutputTokens, mx > 0 { m = m.setting("maxTokens", .number(Double(mx))) }
+            return m
+        }
+        return .array(arr)
+    }
+
+    private static var lastFingerprint: String?
+
+    @MainActor
+    private static func fingerprint() -> String {
+        var parts: [String] = []
+        for inst in ProviderConfigStore.shared.instances where inst.isEnabled {
+            guard let api = piAPI(for: inst.providerType) else { continue }
+            let key = (ProviderKeychainHelper.loadAPIKey(instanceId: inst.id) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let entries = ProviderConfigStore.shared.modelEntries.filter { $0.providerInstanceId == inst.id && !$0.isHidden }
+            let ms = entries.map { "\($0.baseModel.id):\($0.overrides.displayName ?? $0.baseModel.displayName):\($0.overrides.contextWindow ?? $0.baseModel.contextWindow ?? -1):\($0.overrides.maxOutputTokens ?? $0.baseModel.maxOutputTokens ?? -1)" }.joined(separator: ",")
+            parts.append([inst.id, inst.label, api, inst.customBaseURL ?? "", key, ms].joined(separator: "|"))
+        }
+        return parts.joined(separator: "||")
+    }
+
+    /// Push provider config (`settings/update` ns `llm-pi-ai`) + credentials (`credentials/set`) to the
+    /// DSH host. Fingerprint-gated: unchanged config does zero RPC (pass force to re-push after restart).
+    @MainActor
+    static func sync(using engine: DshEngine, force: Bool = false) async {
+        let fp = fingerprint()
+        if !force && fp == lastFingerprint { return }
+        let rs = routes()
+        var providers: [String: DshJSON] = [:]
+        for r in rs {
+            guard let inst = ProviderConfigStore.shared.instances.first(where: { $0.id == r.instanceId }) else { continue }
+            var pconfig: DshJSON = [
+                "api": .string(r.api),
+                "baseURL": .string(r.baseURL),
+                "apiKeyEnv": .string(r.apiKeyEnv),
+                "displayName": .string(inst.label),
+            ]
+            let ms = modelsJSON(for: inst)
+            if !ms.array.isEmpty { pconfig = pconfig.setting("models", ms) }
+            providers[r.routeId] = pconfig
+        }
+        for r in rs {
+            _ = try? await engine.rawCall("credentials/set", ["ref": .string(r.apiKeyEnv), "value": .string(r.apiKey)])
+        }
+        if !providers.isEmpty {
+            _ = try? await engine.rawCall("settings/update", ["ns": .string("llm-pi-ai"), "patch": ["providers": .object(providers)]])
+        }
+        lastFingerprint = fp
+    }
+
+    /// Legacy env fallback when launching the host: DeepSeek instance key if present.
+    @MainActor
     static func deepSeekAPIKey() -> String {
-        guard let inst = deepSeekInstance() else { return "" }
-        let key = ProviderKeychainHelper.loadAPIKey(instanceId: inst.id) ?? ""
-        return key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let inst = ProviderConfigStore.shared.instances.first(where: { inst in
+            inst.isEnabled && inst.providerType == .openAI &&
+            ((inst.customBaseURL ?? "").contains("api.deepseek.com") || inst.label.lowercased().contains("deepseek"))
+        }) else { return "" }
+        return (ProviderKeychainHelper.loadAPIKey(instanceId: inst.id) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -2290,36 +2416,37 @@ extension AIChatViewModel {
         try await runDshLoop()
     }
 
-    /// Sync DSH's model catalog into the native DeepSeek provider's model entries so the
-    /// native model picker shows exactly what DSH can run; then tell DSH which bound entry to use.
+    /// Sync DSH's `models/catalog` into the native provider model entries: each catalog group id is
+    /// a route `om-<instance-uuid>` -> write that group's models as ModelEntry rows on that instance.
+    /// Then bind the catalog default if this session has no valid binding, and select the bound entry in DSH.
     @MainActor
     func dshSyncModelCatalog(using engine: DshEngine, dshSessionId: String) async {
+        await DshProviderBridge.sync(using: engine)
         guard let catalog = try? await engine.modelCatalog() else { return }
         let groups = catalog["groups"].array
         let dflt = catalog["default"]
         let defProvider = dflt["provider"].string ?? ""
         let defModel = dflt["model"].string ?? ""
 
-        var providerByModel: [String: String] = [:]
         for g in groups {
-            let pid = g["id"].string ?? ""
+            let rid = g["id"].string ?? ""
+            guard let iid = DshProviderBridge.instanceId(fromRouteId: rid) else { continue }
+            let instLabel = ProviderConfigStore.shared.instances.first(where: { $0.id == iid })?.label ?? rid
             for m in g["models"].array {
                 guard let mid = m["id"].string, !mid.isEmpty else { continue }
-                if providerByModel[mid] == nil { providerByModel[mid] = pid }
-                if let inst = DshKeyBridge.deepSeekInstance() {
-                    let reasoningFlag: Bool? = m["reasoning"].isNull ? nil : true
-                    let mdl = LLMModel(id: mid, displayName: m["name"].string ?? mid, provider: "DeepSeek",
-                                       supportsReasoning: reasoningFlag)
-                    _ = ProviderConfigStore.shared.addEntry(ModelEntry(providerInstanceId: inst.id, model: mdl))
-                }
+                let reasoningFlag: Bool? = m["reasoning"].isNull ? nil : true
+                let mdl = LLMModel(id: mid, displayName: m["name"].string ?? mid, provider: instLabel,
+                                   supportsReasoning: reasoningFlag)
+                _ = ProviderConfigStore.shared.addEntry(ModelEntry(providerInstanceId: iid, model: mdl))
             }
         }
 
         // If this session has no valid binding yet, bind the catalog default (native picker shows it selected).
-        if let sid = sessionId, let inst = DshKeyBridge.deepSeekInstance(), !defModel.isEmpty {
+        if let sid = sessionId, !defModel.isEmpty,
+           let iid = DshProviderBridge.instanceId(fromRouteId: defProvider) {
             let ref = ProviderConfigStore.shared.binding(for: sid)?.primarySource.preferredReference
             let hasValid = ref.map { r in ProviderConfigStore.shared.modelEntries.contains { $0.id == r } } ?? false
-            if !hasValid, let e = ProviderConfigStore.shared.modelEntries.first(where: { $0.id == "\(inst.id)/\(defModel)" }) {
+            if !hasValid, let e = ProviderConfigStore.shared.modelEntries.first(where: { $0.id == "\(iid)/\(defModel)" }) {
                 ProviderConfigStore.shared.setBinding(
                     SessionModelBinding(sessionId: sid,
                                         primarySource: .directEntry(modelEntryId: e.uuid, compositeKey: e.id),
@@ -2328,11 +2455,10 @@ extension AIChatViewModel {
             }
         }
 
-        // Tell DSH which model the native selection corresponds to.
+        // Tell DSH which model the native selection corresponds to (route id = om-<instance lowercased>).
         if let entry = resolveCurrentEntry() {
-            let mid = entry.baseModel.id
-            let pid = providerByModel[mid] ?? defProvider
-            if !pid.isEmpty { try? await engine.selectModel(sessionId: dshSessionId, provider: pid, model: mid) }
+            let rid = DshProviderBridge.routeId(for: entry.providerInstanceId)
+            try? await engine.selectModel(sessionId: dshSessionId, provider: rid, model: entry.baseModel.id)
         }
     }
 
@@ -2617,7 +2743,19 @@ final class DshLocalEngine {
     }
 
     /// Make sure the engine is unpacked and its local web host is running.
+    private var pendingEnsure: Task<DshEngine, Error>?
+
+    /// Single-flight: concurrent callers (prewarm + .active + first message) share one unpack/start.
     func ensureEngine() async throws -> DshEngine {
+        if let engine { return engine }
+        if let p = pendingEnsure { return try await p.value }
+        let t = Task { @MainActor in try await self.ensureEngineImpl() }
+        pendingEnsure = t
+        defer { pendingEnsure = nil }
+        return try await t.value
+    }
+
+    private func ensureEngineImpl() async throws -> DshEngine {
         if let engine { return engine }
 
         let fm = FileManager.default
@@ -2673,7 +2811,7 @@ final class DshLocalEngine {
 
         if token == nil {
             var command = "cd \(Self.linuxDir)/dsh && DSH_HOME=\(Self.linuxDir)/home "
-            let apiKey = DshKeyBridge.deepSeekAPIKey()
+            let apiKey = DshProviderBridge.deepSeekAPIKey()
             if !apiKey.isEmpty {
                 command += "DEEPSEEK_API_KEY=\(shellQuote(apiKey)) "
             }
@@ -2719,6 +2857,7 @@ final class DshLocalEngine {
         }
         let eng = DshEngine(origin: url, token: tok)
         engine = eng
+        await DshProviderBridge.sync(using: eng, force: true)
         return eng
     }
 
